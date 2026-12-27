@@ -1863,8 +1863,11 @@ describe("saved MCP aliases", () => {
         tools.splice(0, tools.length, ...weatherTools(calls, next, guide, marked));
         catalog.refreshTools(() => {});
       };
-      const run = async (...requests: WeatherCall[]) =>
-        (await invoke(list(), liveAllowedToolNames, requests)).results;
+      const run = async (...requests: WeatherCall[]) => {
+        const listed = list();
+        const guard = readReservedMcpNames(pin);
+        return (await invoke(listed, liveAllowedToolNames, requests, guard)).results;
+      };
       const lookup = async (requests: WeatherCall[], listed = list()) => {
         const { results } = await invoke(listed, liveAllowedToolNames, [
           ...requests,
@@ -2258,7 +2261,7 @@ describe("saved MCP aliases", () => {
       const damaged = { "no field": undefined, text: "broken", number: { [alias]: 7 } }[change];
       if (damaged || change === "no field") {
         const saved = load().entries.findLast((entry) => entry.type === "custom")!;
-        manager.appendCustomEntry("openclaw.system-prompt", {
+        await manager.appendCustomEntryAsync("openclaw.system-prompt", {
           ...(saved.data as object),
           missingToolIdentities: damaged,
         });
@@ -2298,6 +2301,116 @@ describe("saved MCP aliases", () => {
         await back.run(...names.filter((name) => name !== alias).map((name) => makeCall(name)));
       }
       expect(calls).toContain(original);
+    },
+  );
+
+  it.each([undefined, false] as const)(
+    "keeps a saved name when its tool returns to the same person (search %s)",
+    async (search) => {
+      const { current, calls, open } = weatherSession();
+      for (const [requester, raw] of [
+        ["alice", [original]],
+        ["bob", []],
+      ] as const) {
+        current.requesterMcpListingKey = requester;
+        const turn = await open([...raw], search);
+        turn.list();
+        await turn.save();
+      }
+      const back = await open([original], search);
+      const names = back.list().map((tool) => tool.name);
+      expect(names.filter((name) => name.startsWith("weather"))).toEqual([alias]);
+      await back.run(makeCall(alias));
+      expect(calls).toEqual([original]);
+    },
+  );
+
+  it.each([undefined, false] as const)(
+    "keeps a saved name after a similar tool was refused (search %s)",
+    async (search) => {
+      const { current, calls, open } = weatherSession();
+      for (const [requester, raw] of [
+        ["alice", [original]],
+        ["bob", []],
+        ["alice", [other]],
+      ] as const) {
+        current.requesterMcpListingKey = requester;
+        const turn = await open([...raw], search);
+        turn.list();
+        if (raw[0] === other) {
+          expectRefused((await turn.run(makeCall(alias)))[0]);
+          expect(calls).toEqual([]);
+        }
+        await turn.save();
+      }
+      const back = await open([original], search);
+      expect(back.list().map((tool) => tool.name)).toContain(alias);
+      await back.run(makeCall(alias));
+      expect(calls).toEqual([original]);
+    },
+  );
+
+  const directWeather: Search = {
+    enabled: true,
+    mode: "tools",
+    exclude: [{ source: "mcp", name: "weather__*" }],
+  };
+  it.each(
+    ["bob", "alice"].flatMap((who) =>
+      [undefined, false, directWeather].flatMap((search) =>
+        [original, other].map((raw) => ({ who, search, raw })),
+      ),
+    ),
+  )("keeps a saved suffix on its own tool (%j)", async ({ who, search, raw }) => {
+    const { current, calls, open } = weatherSession();
+    const suffix = alias + "-2";
+    const turn = async (requester: string, live: string[]) => {
+      current.requesterMcpListingKey = requester;
+      const opened = await open(live, search);
+      opened.list();
+      return opened;
+    };
+    const first = await turn("alice", both);
+    await first.run(makeCall(suffix));
+    expect(calls.splice(0)).toEqual([original]);
+    await first.save();
+    await (await turn("bob", [])).save();
+    for (const live of [[raw], both, [other], [original]]) {
+      const next = await turn(who, live);
+      const results = await next.run(makeCall(alias), makeCall(suffix));
+      for (const [i, owner] of [other, original].entries()) {
+        if (!live.includes(owner)) {
+          expect(results[i]).toMatchObject({ toolName: i ? suffix : alias });
+          expect(JSON.stringify(results[i])).toMatch(/not available|not found/);
+        }
+      }
+      expect(calls.splice(0)).toEqual(both.filter((name) => live.includes(name)));
+      await next.save();
+    }
+  });
+
+  it.each([undefined, false, directWeather])(
+    "keeps every saved name after its tool also got a suffix (search %j)",
+    async (search) => {
+      const { current, calls, open } = weatherSession();
+      const names = [alias];
+      for (const [requester, live] of [
+        ["alice", [original]],
+        ["bob", both],
+        ["alice", [original]],
+        ["alice", [original]],
+      ] as const) {
+        current.requesterMcpListingKey = requester;
+        const turn = await open([...live], search);
+        turn.list();
+        if (requester === "alice") {
+          await turn.run(...names.map((name) => makeCall(name)));
+          expect(calls.splice(0)).toEqual(names.map(() => original));
+        } else {
+          names.push(alias + "-2");
+        }
+        await turn.save();
+      }
     },
   );
 
@@ -2349,20 +2462,24 @@ describe("saved MCP aliases", () => {
   );
 
   it.each([false, true])(
-    "keeps alternating requester names distinct (persisted=%s)",
+    "never moves an alternating requester's name to another tool (persisted=%s)",
     async (persisted) => {
       const { save, current, load, surface } = weatherSession();
       const memory = load();
-      const seen = new Set<string>();
-      for (const requester of ["alice", "bob", "alice", "bob"]) {
+      const owners = new Map<string, string>();
+      for (const requester of ["alice", "bob", "alice", "bob", "bob", "alice"]) {
         current.requesterMcpListingKey = requester;
         const pin = persisted ? load() : { ...memory, ...current };
-        const tools = weatherTools([], [requester === "alice" ? original : other]);
+        const raw = requester === "alice" ? original : other;
+        const tools = weatherTools([], [raw]);
         const listed = surface(pin, tools);
-        expect(listed).toHaveLength(seen.size ? 2 : 1);
-        const live = listed.find((t) => t.execute === tools[0]!.execute)!;
-        expect(seen.has(live.name)).toBe(false);
-        seen.add(live.name);
+        const live = listed.filter((t) => t.execute === tools[0]!.execute);
+        expect(live).toHaveLength(1);
+        for (const refused of listed.filter((t) => t !== live[0])) {
+          await expectGated(refused);
+        }
+        expect(owners.get(live[0]!.name) ?? raw).toBe(raw);
+        owners.set(live[0]!.name, raw);
         await save(pin, persisted);
       }
     },
