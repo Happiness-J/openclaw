@@ -2,22 +2,29 @@ name: Windows Testbox Probe
 
 on:
   workflow_dispatch:
+    inputs:
+      cases:
+        description: JSON list of cases
+        required: true
+        type: string
+      short:
+        description: Set to 1 to check the setup without updating
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   update:
-    name: ${{ matrix.mode }} ${{ matrix.from }}
+    name: ${{ matrix.account }} ${{ matrix.install }} ${{ matrix.first }} ${{ matrix.from }}
     runs-on: windows-2025
     timeout-minutes: 170
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
-        include:
-          - { mode: terminal, from: 2026.11.6 }
-          - { mode: terminal, from: 2026.11.10 }
-          - { mode: rpc, from: 2026.12.20 }
+        include: ${{ fromJSON(inputs.cases) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,12 +39,15 @@ jobs:
         env:
           FROM: ${{ matrix.from }}
           TO: 2026.12.21
-          MODE: ${{ matrix.mode }}
+          ACCOUNT: ${{ matrix.account }}
+          INSTALL: ${{ matrix.install }}
+          FIRST: ${{ matrix.first }}
+          SHORT: ${{ inputs.short }}
         run: node c265\probe.mjs
       - name: Keep the logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: c265-${{ matrix.mode }}-${{ matrix.from }}
-          path: C:\Users\runneradmin\c265-out
+          name: c265-${{ matrix.account }}-${{ matrix.install }}-${{ matrix.first }}-${{ matrix.from }}
+          path: C:\c265\out
           retention-days: 3
