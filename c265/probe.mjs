@@ -9,8 +9,8 @@ const { FROM, TO, ACCOUNT, INSTALL, FIRST, SHORT } = process.env;
 const short = SHORT === "1";
 const BASE = "C:\\c265", OUT = path.join(BASE, "out"), PORT = 18789;
 const standard = ACCOUNT === "standard";
-const USER = standard ? "c265user" : os.userInfo().username;
-const HOME = standard ? `C:\\Users\\${USER}` : os.homedir();
+const USER = standard ? "c265user" : "c265admin";
+const HOME = `C:\\Users\\${USER}`;
 const PASSWORD = `Aa1!${crypto.randomBytes(12).toString("hex")}`;
 const PREFIX = path.join(HOME, "AppData", "Roaming", "npm");
 const ROOT = path.join(PREFIX, "node_modules", "openclaw");
@@ -41,12 +41,8 @@ const run = (cmd, args, ms = 120000, extra = {}) => new Promise((done) => {
 const ps = (s, ms, extra) => run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference='Stop'; ${s}`], ms, extra);
 
 const start = {
-  normal: (cmd) => standard
-    ? ps(`$c=New-Object pscredential("$env:COMPUTERNAME\\${USER}",(ConvertTo-SecureString $env:C265_PW -AsPlainText -Force)); Start-Process -FilePath cmd.exe -ArgumentList '/c','${cmd}' -Credential $c -LoadUserProfile -WorkingDirectory '${BASE}'`, 120000, { C265_PW: PASSWORD })
-    : ps(`$a=New-ScheduledTaskAction -Execute cmd.exe -Argument '/c ${cmd}' -WorkingDirectory '${BASE}'; $p=New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\\${USER}" -LogonType Interactive -RunLevel Limited; $s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 3); Register-ScheduledTask -TaskName c265-normal -Action $a -Principal $p -Settings $s -Force | Out-Null; Start-ScheduledTask -TaskName c265-normal`),
-  elevated: (cmd) => standard
-    ? ps(`$a=New-ScheduledTaskAction -Execute cmd.exe -Argument '/c ${cmd}' -WorkingDirectory '${BASE}'; $s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 3); Register-ScheduledTask -TaskName c265-elevated -Action $a -Settings $s -User "$env:COMPUTERNAME\\${USER}" -Password $env:C265_PW -RunLevel Highest -Force | Out-Null; Start-ScheduledTask -TaskName c265-elevated`, 120000, { C265_PW: PASSWORD })
-    : ps(`$a=New-ScheduledTaskAction -Execute cmd.exe -Argument '/c ${cmd}' -WorkingDirectory '${BASE}'; $p=New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\\${USER}" -LogonType Interactive -RunLevel Highest; $s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 3); Register-ScheduledTask -TaskName c265-elevated -Action $a -Principal $p -Settings $s -Force | Out-Null; Start-ScheduledTask -TaskName c265-elevated`),
+  normal: (cmd) => ps(`$c=New-Object pscredential("$env:COMPUTERNAME\\${USER}",(ConvertTo-SecureString $env:C265_PW -AsPlainText -Force)); Start-Process -FilePath cmd.exe -ArgumentList '/c','${cmd}' -Credential $c -LoadUserProfile -WorkingDirectory '${BASE}'`, 120000, { C265_PW: PASSWORD }),
+  elevated: (cmd) => ps(`$a=New-ScheduledTaskAction -Execute cmd.exe -Argument '/c ${cmd}' -WorkingDirectory '${BASE}'; $s=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 3); Register-ScheduledTask -TaskName c265-elevated -Action $a -Settings $s -User "$env:COMPUTERNAME\\${USER}" -Password $env:C265_PW -RunLevel Highest -Force | Out-Null; Start-ScheduledTask -TaskName c265-elevated`, 120000, { C265_PW: PASSWORD }),
 };
 const clear = Object.keys(process.env)
   .filter((k) => /^(CI|GITHUB_|RUNNER_|ACTIONS_|NODE_OPTIONS|npm_)/i.test(k) || ["FROM", "TO", "ACCOUNT", "INSTALL", "FIRST", "SHORT"].includes(k))
@@ -107,12 +103,15 @@ http.createServer((q, r) => { let b = ""; q.on("data", (d) => (b += d)); q.on("e
 
 const uac = await ps(`$k='HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System'; $v=Get-ItemProperty $k; "EnableLUA=$($v.EnableLUA) FilterAdministratorToken=$($v.FilterAdministratorToken) ConsentPromptBehaviorAdmin=$($v.ConsentPromptBehaviorAdmin)"; "sid=$(([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value -replace '\\d+-(\\d+)$','x-$1')"`);
 log("node", process.version, "windows", os.release(), uac.out.trim().replace(/\r?\n/g, " "), "short=" + short);
-if (standard) {
+{
   const r = await ps(`New-LocalUser -Name ${USER} -Password (ConvertTo-SecureString $env:C265_PW -AsPlainText -Force) -PasswordNeverExpires | Out-Null; Add-LocalGroupMember -Group Users -Member ${USER} -ErrorAction SilentlyContinue`, 60000, { C265_PW: PASSWORD });
   if (r.rc !== 0) fail("user: " + tail(r.out, 500));
+  if (!standard) { const a = await ps(`Add-LocalGroupMember -Group Administrators -Member ${USER}`); if (a.rc !== 0) fail("administrator: " + tail(a.out, 500)); }
+  const right = await ps(`$sid=(Get-LocalUser ${USER}).SID.Value; secedit /export /cfg '${BASE}\\sec.inf' /areas USER_RIGHTS | Out-Null; $t=Get-Content '${BASE}\\sec.inf' | ForEach-Object { if ($_ -like 'SeBatchLogonRight*') { "$_,*$sid" } else { $_ } }; Set-Content '${BASE}\\sec.inf' $t -Encoding Unicode; secedit /configure /db '${BASE}\\sec.sdb' /cfg '${BASE}\\sec.inf' /areas USER_RIGHTS | Out-Null; "exit=$LASTEXITCODE"`);
+  log("batch logon right", right.out.trim());
 }
 const acl = await run("icacls.exe", [BASE, "/grant", `${USER}:(OI)(CI)F`]); if (acl.rc !== 0) fail("acl " + acl.out);
-if (standard) await ps(`$c=New-Object pscredential("$env:COMPUTERNAME\\${USER}",(ConvertTo-SecureString $env:C265_PW -AsPlainText -Force)); Start-Process -FilePath cmd.exe -ArgumentList '/c','exit' -Credential $c -LoadUserProfile -WorkingDirectory '${BASE}' -Wait`, 120000, { C265_PW: PASSWORD });
+await ps(`$c=New-Object pscredential("$env:COMPUTERNAME\\${USER}",(ConvertTo-SecureString $env:C265_PW -AsPlainText -Force)); Start-Process -FilePath cmd.exe -ArgumentList '/c','exit' -Credential $c -LoadUserProfile -WorkingDirectory '${BASE}' -Wait`, 120000, { C265_PW: PASSWORD });
 log("profile exists=" + fs.existsSync(path.join(HOME, "AppData")));
 
 let r = await step("token-normal", "normal", ["ver"], 90000);
@@ -136,7 +135,7 @@ log("GATEWAY INSTALL rc=" + r.rc, tail(r.out, 1800));
 let up = await waitReady("setup", 180);
 if (standard && INSTALL === "elevated") {
   await ps(`Remove-LocalGroupMember -Group Administrators -Member ${USER}; Unregister-ScheduledTask -TaskName c265-elevated -Confirm:$false; Get-ScheduledTask | Where-Object TaskName -like 'OpenClaw*' | Stop-ScheduledTask`);
-  await sleep(5000); await ps(`Get-ScheduledTask | Where-Object TaskName -like 'OpenClaw*' | Start-ScheduledTask`);
+  await sleep(5000); const again = await ps(`Get-ScheduledTask | Where-Object TaskName -like 'OpenClaw*' | Start-ScheduledTask; Start-Sleep 5; Get-ScheduledTask | Where-Object TaskName -like 'OpenClaw*' | Get-ScheduledTaskInfo | ForEach-Object { "lastRun=$($_.LastRunTime) result=$($_.LastTaskResult)" }`); log("task restarted rc=" + again.rc, tail(again.out, 500));
   up = await waitReady("restarted as a standard user", 180);
   r = await step("token-after-demotion", "normal", ["ver"], 90000); log("TOKEN after demotion", JSON.stringify(token(r.who)));
 }
