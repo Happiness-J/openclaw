@@ -158,16 +158,66 @@ if (!FROM.startsWith("2026.12.") && svc.task) {
   const l = await lastRun("after-rpc"); log("RPC rc=" + r.rc, "outageS=" + (await w())); showRun("rpc", l);
   if (l?.status !== "failed" || l?.reason !== "managed-service-handoff-failed") { log("RESULT rpc not refused"); await sleep(1200000); showRun("rpc-late", await lastRun("rpc-late")); await state("rpc-late"); finish(0); }
 }
-const update = async (level) => {
-  log("######## openclaw update,", level, "window"); const before = (await lastRun("before-" + level))?.runId, w = watch();
-  const u = await oc("update-" + level, level, "update", 2700000);
-  log(level, "TOKEN", JSON.stringify(token(u.who)), "UPDATE rc=" + u.rc, "seconds=" + u.s); console.log("   upd: " + tail(u.out, 5000).replaceAll("\n", "\n   upd: "));
-  await waitReady(level, 180); log(level, "OUTAGE s=" + (await w()));
-  const l = await lastRun("after-" + level); showRun(level, l); await state(level); const readable = await chat(level);
-  const v = await oc("version-" + level, "normal", "--version", 60000); log(level, "VERSION in a new window:", v.out.trim());
-  const ok = u.rc === "0" && l?.runId !== before && l?.status === "succeeded" && l?.verification?.runningVersion === TO && (await ready());
-  log("RESULT", level, "updated=" + ok, "chat=" + readable); return ok;
+const STARTUP = path.join(HOME, "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup");
+const full = (label, r) => { log(label, "rc=" + r.rc, "seconds=" + r.s); console.log("   | " + tail(r.out, 20000).trim().replaceAll("\n", "\n   | ")); return r; };
+const say = async (label, args, ms = 300000) => full(label + ": openclaw " + args, await oc(label, "normal", args, ms));
+const procs = async () => tail((await ps(`Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(node|cmd|wscript|powershell|schtasks)' } | ForEach-Object { $o=Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue; if ($o.User -eq '${USER}') { "$($_.ProcessId) parent=$($_.ParentProcessId) $($_.CommandLine)" } }`)).out, 6000).trim();
+const listener = async () => (await ps(`(Get-NetTCPConnection -LocalPort ${PORT} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess`)).out.trim() || "none";
+const status = async (label, line = ocLine("gateway status --json")) => {
+  const x = await step("reader-" + label, "normal", [line], 180000), j = json(x.out);
+  log(label, "READER rc=" + x.rc, "cli=" + (j?.cli?.version ?? "?"), "runtime=" + redact(JSON.stringify(j?.service?.runtime ?? null)).slice(0, 1500));
+  if (!j) console.log("   | " + tail(x.out, 3000).trim().replaceAll("\n", "\n   | "));
 };
-const ok = await update(FIRST);
-if (!ok && FIRST === "normal" && !standard) await update("elevated");
+const health = async (label) => {
+  const h = await oc("health-" + label, "normal", "health", 120000);
+  log(label, "HEALTH rc=" + h.rc, "readyz=" + (await ready()), "listener pid=" + (await listener()), tail(h.out, 500).trim().replace(/\r?\n/g, " | "));
+};
+const startAndCheck = async (label) => {
+  await say(label, "gateway start", 600000);
+  const a = Date.now(); await sleep(30000); await health(label + "-30s");
+  if (!(await waitReady(label, 270))) { await health(label + "-5min"); return false; }
+  await sleep(Math.max(0, 300000 - (Date.now() - a))); await health(label + "-5min"); await state(label);
+  const readable = await chat(label); return (await ready()) && readable;
+};
+
+log("######## 0 update from", FROM);
+let watching = true;
+const observer = (async () => { while (watching) { fs.appendFileSync(path.join(OUT, "processes.log"), `\n== ${new Date().toISOString()} ready=${await ready()} listener=${await listener()}\n${await procs()}\n`); await sleep(15000); } })();
+const w = watch(), u = await oc("update", "normal", "update", 5400000);
+log("TOKEN", JSON.stringify(token(u.who)), "started", new Date(Date.now() - u.s * 1000).toISOString()); full("update", u);
+await waitReady("after update", 180); log("OUTAGE s=" + (await w())); watching = false; await observer;
+
+log("######## 1 state after the update");
+log("version on disk=" + installed()); await state("after"); log("processes:\n" + (await procs()));
+await say("status-text", "update status"); showRun("after", await lastRun("after")); await status("after-update");
+const down = !(await ready()); log("RESULT gateway down after update=" + down, "target reached=" + (installed() === TO));
+
+log("######## 2 gateway start");
+let alive = await startAndCheck("start"); log("RESULT gateway start works=" + alive);
+if (!alive) {
+  log("######## 3 only what the messages and docs name");
+  await say("deep", "gateway status --deep"); await say("repair", "update repair", 1800000);
+  alive = (await ready()) || (await startAndCheck("start-after-repair")); log("RESULT after repair works=" + alive);
+  await say("status-text-after-repair", "update status");
+}
+if (alive) {
+  log("######## 4 login item run by hand, NOT a real sign-in"); await ps(`Get-CimInstance Win32_Process | ForEach-Object { $o=Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue; if ($o.User -eq '${USER}') { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }`); await sleep(5000); log("all processes of the user ended, ready=" + (await ready()), "left:", (await procs()) || "none");
+  const item = fs.readdirSync(STARTUP).find((x) => /openclaw/i.test(x)); log("item", item);
+  full("login item", await step("login-item", "normal", [`wscript.exe //B "${path.win32.join(STARTUP, item ?? "missing")}"`], 120000));
+  log("RESULT login item starts it=" + (await waitReady("login item", 240)));
+  if (!(await ready())) await startAndCheck("start-after-item");
+  log("######## 5 update once more"); const pid = await listener(), again = watch();
+  await say("update-again", "update", 5400000); await sleep(60000); await health("again"); await state("again"); showRun("again", await lastRun("again"));
+  log("RESULT second update outageS=" + (await again()), "same process=" + (pid === (await listener())), "version=" + installed());
+}
+log("######## 6 how both versions read a stopped login item");
+const OLD = path.win32.join(BASE, "old");
+r = await step("old-install", "normal", [`call npm install -g --prefix "${OLD}" openclaw@${FROM} --no-audit --no-fund`], 1500000); log("old install rc=" + r.rc);
+const old = `node "${path.win32.join(OLD, "node_modules", "openclaw", "openclaw.mjs")}" gateway status --json`;
+await status("running-new"); await status("running-old", old);
+await say("stop-for-reader", "gateway stop", 300000); await sleep(5000);
+await status("stopped-new"); await status("stopped-old", old);
+
+for (const [from, to] of [[path.join(HOME, "AppData/Local/Temp/openclaw"), "tmp-openclaw"], [path.join(STATE, "logs"), "state-logs"]]) { try { fs.cpSync(from, path.join(OUT, to), { recursive: true }); } catch (e) { log("copy", to, e.code); } }
+try { for (const d of fs.readdirSync(path.join(HOME, "AppData/Local/Temp")).filter((x) => x.startsWith("openclaw-update-report"))) fs.cpSync(path.join(HOME, "AppData/Local/Temp", d), path.join(OUT, d), { recursive: true }); } catch (e) { log("reports", e.code); }
 finish(0);
