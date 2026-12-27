@@ -148,76 +148,103 @@ await sleep(4000); if (!(await chat("before"))) fail("chat readback"); await sta
 r = await oc("version", "normal", "--version", 60000); log("VERSION", r.out.trim(), "rc=" + r.rc);
 r = await step("exit-code-check", "normal", ["exit /b 7"], 60000); if (r.rc !== "7") fail("exit code check read " + r.rc);
 
-if (short) {
-  if (!standard) { r = await oc("elevated-check", "elevated", "--version", 90000); log("TOKEN elevated window", JSON.stringify(token(r.who)), "rc=" + r.rc, "output=" + r.out.trim()); }
-  showRun("short", await lastRun("short")); log("SHORT-OK"); finish(0);
-}
 
-if (!FROM.startsWith("2026.12.") && svc.task) {
-  const w = watch(); r = await gatewayCall("update-run", "update.run", {}, 120000); await sleep(20000);
-  const l = await lastRun("after-rpc"); log("RPC rc=" + r.rc, "outageS=" + (await w())); showRun("rpc", l);
-  if (l?.status !== "failed" || l?.reason !== "managed-service-handoff-failed") { log("RESULT rpc not refused"); await sleep(1200000); showRun("rpc-late", await lastRun("rpc-late")); await state("rpc-late"); finish(0); }
-}
-const STARTUP = path.join(HOME, "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup");
-const full = (label, r) => { log(label, "rc=" + r.rc, "seconds=" + r.s); console.log("   | " + tail(r.out, 20000).trim().replaceAll("\n", "\n   | ")); return r; };
-const say = async (label, args, ms = 300000) => full(label + ": openclaw " + args, await oc(label, "normal", args, ms));
-const procs = async () => tail((await ps(`Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(node|cmd|wscript|powershell|schtasks)' } | ForEach-Object { $o=Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue; if ($o.User -eq '${USER}') { "$($_.ProcessId) parent=$($_.ParentProcessId) $($_.CommandLine)" } }`)).out, 6000).trim();
-const listener = async () => (await ps(`(Get-NetTCPConnection -LocalPort ${PORT} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess`)).out.trim() || "none";
-const status = async (label, line = ocLine("gateway status --json")) => {
-  const x = await step("reader-" + label, "normal", [line], 180000), j = json(x.out);
-  log(label, "READER rc=" + x.rc, "cli=" + (j?.cli?.version ?? "?"), "runtime=" + redact(JSON.stringify(j?.service?.runtime ?? null)).slice(0, 1500));
-  if (!j) console.log("   | " + tail(x.out, 3000).trim().replaceAll("\n", "\n   | "));
+const reader = path.join(BASE, "reader.mjs");
+fs.writeFileSync(reader, `
+import cp from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { pathToFileURL } from "node:url";
+const [label, limit] = process.argv.slice(2);
+const dist = ${JSON.stringify(path.join(ROOT, "dist"))};
+const calls = [], real = cp.spawnSync;
+cp.spawnSync = (file, args, options) => {
+  const text = (args ?? []).join(" ");
+  const kind = /Get-NetTCPConnection -ErrorAction Stop/.test(text) ? "port" : /Get-CimInstance Win32_Process -ErrorAction Stop/.test(text) ? "processes" : path.win32.basename(String(file)).toLowerCase();
+  const opts = kind === "port" && limit === "60s" ? { ...options, timeout: 60000 } : options;
+  const a = performance.now(), r = real(file, args, opts), ms = Math.round(performance.now() - a);
+  const c = { kind, limitMs: opts?.timeout ?? null, ms, status: r.status, error: r.error?.code ?? null, cutOff: r.error?.code === "ETIMEDOUT" };
+  if (kind === "port") c.listeners = String(r.stdout ?? "").trim().slice(0, 12);
+  if (kind === "processes") { try { const j = JSON.parse(String(r.stdout).trim() || "[]"); c.count = Array.isArray(j) ? j.length : 1; } catch { c.count = "unreadable"; } }
+  if (r.status !== 0) c.stderr = String(r.stderr ?? "").replace(/\\s+/g, " ").slice(0, 200);
+  calls.push(c);
+  return r;
 };
-const health = async (label) => {
-  const h = await oc("health-" + label, "normal", "health", 120000);
-  log(label, "HEALTH rc=" + h.rc, "readyz=" + (await ready()), "listener pid=" + (await listener()), tail(h.out, 500).trim().replace(/\r?\n/g, " | "));
+syncBuiltinESMExports();
+const find = async (name) => {
+  for (const f of fs.readdirSync(dist).filter((x) => /^(service|restart-health)-.*\\.mjs$/.test(x))) {
+    const t = fs.readFileSync(path.join(dist, f), "utf8");
+    if (!t.includes("function " + name + "(")) continue;
+    const m = await import(pathToFileURL(path.join(dist, f)).href);
+    const fn = Object.values(m).find((v) => typeof v === "function" && v.name === name);
+    if (fn) return fn;
+  }
+  throw new Error("missing " + name);
 };
-const startAndCheck = async (label) => {
-  await say(label, "gateway start", 600000);
-  const a = Date.now(); await sleep(30000); await health(label + "-30s");
-  if (!(await waitReady(label, 270))) { await health(label + "-5min"); return false; }
-  await sleep(Math.max(0, 300000 - (Date.now() - a))); await health(label + "-5min"); await state(label);
-  const readable = await chat(label); return (await ready()) && readable;
+const out = { label, limit };
+try {
+  const read = await find("readGatewayServiceState"), service = (await find("resolveGatewayService"))();
+  if (label.startsWith("wait")) {
+    const waitFor = await find("waitForGatewayHealthyRestart"), createDeadline = await find("createGatewayRestartDeadline");
+    const deadline = createDeadline({ timeoutMs: 300000 }), a = performance.now(), seen = [];
+    let phase = "none", since = a; const phases = {}, inner = deadline.read.bind(deadline);
+    deadline.read = async (name, operation) => { const b = performance.now(); phase = name; try { return await inner(name, operation); } finally { const p = (phases[name] ??= { n: 0, ms: 0, max: 0 }); const ms = Math.round(performance.now() - b); p.n++; p.ms += ms; p.max = Math.max(p.max, ms); } };
+    try {
+      const s = await waitFor({ service, port: 18789, env: process.env, deadline, signal: deadline.signal, timeoutMs: 300000, deadlineOutcome: "snapshot", expectedVersion: "2026.12.22", requireChannelHealth: false, supervisorKeepsAlive: false,
+        onObservation: (x) => seen.push([Math.round((performance.now() - a) / 1000), x.runtime.status, x.portUsage.status, x.runtime.detail]) });
+      out.outcome = s.waitOutcome; out.status = s.runtime?.status; out.detail = s.runtime?.detail;
+    } catch (e) { out.thrown = String(e?.message ?? e).slice(0, 400); }
+    out.ms = Math.round(performance.now() - a); out.lastPhase = phase; out.phases = phases; out.rounds = seen.length; out.seen = [...seen.slice(0, 4), ...seen.slice(4).slice(-3)];
+    out.calls = calls.slice(0, 12); out.portMs = calls.filter((c) => c.kind === "port").map((c) => c.ms);
+    console.log("READ " + JSON.stringify(out)); process.exit(0);
+  }
+  const a = performance.now();
+  try {
+    const s = await read(service, { env: process.env, requireEffective: true, requireLoadedCommand: true, requireExclusiveState: true, timeoutMs: 1800000 });
+    out.status = s.runtime?.status; out.detail = s.runtime?.detail; out.command = !!s.command; out.startupEntry = s.runtime?.windowsStartupEntry === true; out.inspectionFailure = !!s.runtime?.inspectionFailure;
+  } catch (e) { out.thrown = String(e?.message ?? e).slice(0, 400); }
+  out.ms = Math.round(performance.now() - a);
+} catch (e) { out.broken = String(e?.stack ?? e).slice(0, 600); }
+out.calls = calls;
+console.log("READ " + JSON.stringify(out));
+setTimeout(() => process.exit(0), 500);
+`);
+const line = (label, limit) => `node "${reader}" ${label} ${limit}`;
+const results = [];
+const collect = (label, r) => {
+  const rows = r.out.split(/\r?\n/).filter((l) => l.startsWith("READ ")).map((l) => JSON.parse(l.slice(5)));
+  for (const x of rows) { results.push(x); log("READ", redact(JSON.stringify(x))); }
+  if (!rows.length || r.rc !== "0") log(label, "rc=" + r.rc, "seconds=" + r.s, tail(r.out, 1500));
+  return rows;
 };
+const pairs = async (label, count) => { for (let i = 1; i <= count; i++) for (const limit of i % 2 ? ["5s", "60s"] : ["60s", "5s"]) collect(label, await step(`${label}-${i}-${limit}`, "normal", [line(`${label}-${i}`, limit)], 300000)); };
+if (!svc.startup || svc.task) fail("not a login item install: " + svc.text);
 
-log("######## 0 update from", FROM);
-let watching = true;
-const observer = (async () => { while (watching) { fs.appendFileSync(path.join(OUT, "processes.log"), `\n== ${new Date().toISOString()} ready=${await ready()} listener=${await listener()}\n${await procs()}\n`); await sleep(15000); } })();
-const w = watch(), u = await oc("update", "normal", "update", 5400000);
-log("TOKEN", JSON.stringify(token(u.who)), "started", new Date(Date.now() - u.s * 1000).toISOString()); full("update", u);
-await waitReady("after update", 180); log("OUTAGE s=" + (await w())); watching = false; await observer;
+log("######## running");
+await pairs("running", 3);
+log("still ready=" + (await ready()));
 
-log("######## 1 state after the update");
-log("version on disk=" + installed()); await state("after"); log("processes:\n" + (await procs()));
-await say("status-text", "update status"); showRun("after", await lastRun("after")); await status("after-update");
-const down = !(await ready()); log("RESULT gateway down after update=" + down, "target reached=" + (installed() === TO));
-
-log("######## 2 gateway start");
-let alive = await startAndCheck("start"); log("RESULT gateway start works=" + alive);
-if (!alive) {
-  log("######## 3 only what the messages and docs name");
-  await say("deep", "gateway status --deep"); await say("repair", "update repair", 1800000);
-  alive = (await ready()) || (await startAndCheck("start-after-repair")); log("RESULT after repair works=" + alive);
-  await say("status-text-after-repair", "update status");
-}
-if (alive) {
-  log("######## 4 login item run by hand, NOT a real sign-in"); await ps(`Get-CimInstance Win32_Process | ForEach-Object { $o=Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue; if ($o.User -eq '${USER}') { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }`); await sleep(5000); log("all processes of the user ended, ready=" + (await ready()), "left:", (await procs()) || "none");
-  const item = fs.readdirSync(STARTUP).find((x) => /openclaw/i.test(x)); log("item", item);
-  full("login item", await step("login-item", "normal", [`wscript.exe //B "${path.win32.join(STARTUP, item ?? "missing")}"`], 120000));
-  log("RESULT login item starts it=" + (await waitReady("login item", 240)));
-  if (!(await ready())) await startAndCheck("start-after-item");
-  log("######## 5 update once more"); const pid = await listener(), again = watch();
-  await say("update-again", "update", 5400000); await sleep(60000); await health("again"); await state("again"); showRun("again", await lastRun("again"));
-  log("RESULT second update outageS=" + (await again()), "same process=" + (pid === (await listener())), "version=" + installed());
-}
-log("######## 6 how both versions read a stopped login item");
-const OLD = path.win32.join(BASE, "old");
-r = await step("old-install", "normal", [`call npm install -g --prefix "${OLD}" openclaw@${FROM} --no-audit --no-fund`], 1500000); log("old install rc=" + r.rc);
-const old = `node "${path.win32.join(OLD, "node_modules", "openclaw", "openclaw.mjs")}" gateway status --json`;
-await status("running-new"); await status("running-old", old);
-await say("stop-for-reader", "gateway stop", 300000); await sleep(5000);
-await status("stopped-new"); await status("stopped-old", old);
-
-for (const [from, to] of [[path.join(HOME, "AppData/Local/Temp/openclaw"), "tmp-openclaw"], [path.join(STATE, "logs"), "state-logs"]]) { try { fs.cpSync(from, path.join(OUT, to), { recursive: true }); } catch (e) { log("copy", to, e.code); } }
-try { for (const d of fs.readdirSync(path.join(HOME, "AppData/Local/Temp")).filter((x) => x.startsWith("openclaw-update-report"))) fs.cpSync(path.join(HOME, "AppData/Local/Temp", d), path.join(OUT, d), { recursive: true }); } catch (e) { log("reports", e.code); }
+const reinstall = [`call npm uninstall -g openclaw --no-audit --no-fund`, `call npm install -g openclaw@${FROM} --no-audit --no-fund --prefer-offline`];
+r = await step("stop", "normal", [ocLine("gateway stop --force")], 300000); log("STOP rc=" + r.rc, tail(r.out, 600));
+await sleep(5000); log("stopped: ready=" + (await ready())); await state("stopped");
+if (await ready()) fail("the Gateway did not stop");
+const cold = async (label, extra, order) => {
+  log("######## " + label);
+  const x = await step(label, "normal", [...reinstall, ...extra, `echo READY %time%`, ...order.map((l) => line(label, l))], 1800000);
+  log(label, "seconds=" + x.s, "version=" + installed()); collect(label, x);
+};
+await cold("cold-install", [], ["5s", "60s"]);
+await cold("cold-install-reversed", [], ["60s", "5s"]);
+await cold("cold-doctor", [ocLine("doctor --fix --non-interactive >nul 2>&1")], ["5s", "60s"]);
+log("before warm: ready=" + (await ready()));
+await pairs("stopped", 5);
+log("######## the real wait, at most 5 minutes each");
+for (const limit of ["5s", "60s"]) collect("wait", await step("wait-" + limit, "normal", [line("wait", limit)], 480000));
+log("######## running again");
+r = await oc("start", "normal", "gateway start", 300000); log("START rc=" + r.rc, tail(r.out, 400));
+if (await waitReady("start", 180)) await pairs("running-again", 2);
+const wrong = results.filter((x) => x.label.startsWith("running") && x.status === "stopped");
+log("RESULT reads=" + results.length, "running read as stopped=" + wrong.length);
+for (const g of ["running", "cold", "stopped"]) for (const l of ["5s", "60s"]) { const x = results.filter((y) => y.label.startsWith(g) && y.limit === l); const port = x.flatMap((y) => y.calls.filter((c) => c.kind === "port")); log("RESULT", g, l, JSON.stringify(x.map((y) => y.status ?? "error")), "port ms=" + JSON.stringify(port.map((c) => c.ms)), "cut off=" + port.filter((c) => c.cutOff).length); }
 finish(0);
