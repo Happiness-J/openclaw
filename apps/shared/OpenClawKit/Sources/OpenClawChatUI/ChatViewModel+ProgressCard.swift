@@ -34,6 +34,7 @@ extension OpenClawChatViewModel {
     func scheduleProgressCardFetch(for session: SessionSnapshot? = nil) -> Task<Void, Never>? {
         let session = session ?? self.currentSessionSnapshot()
         guard self.isCurrentSession(session) else { return nil }
+        self.loadedProgressCardTarget = nil
         self.lastIssuedProgressCardRequestID &+= 1
         let request = ProgressCardRequest(
             session: session,
@@ -71,7 +72,14 @@ extension OpenClawChatViewModel {
                 request.progressCardGeneration,
                 OpenClawChatSessionTarget(sessionKey: key, agentID: owner))
         }
-        self.scheduleProgressCardFetch(for: request.session)
+        // Changes arrive as events during a run. The read that finds it finished still reconciles a lost event.
+        let isRunning = self.hasBlockingRunActivity && info?.hasActiveRun == true
+        let loaded = self.loadedProgressCardTarget
+        if !isRunning || loaded?.generation != self.progressCardGeneration ||
+            loaded?.target != self.progressCardTarget(for: request.session)
+        {
+            self.scheduleProgressCardFetch(for: request.session)
+        }
         self.watchSessionPullRequests()
     }
 
@@ -202,6 +210,7 @@ extension OpenClawChatViewModel {
                 return
             }
             self.applyProgressCard(card)
+            self.loadedProgressCardTarget = (request.generation, target)
             if self.errorText == OpenClawChatTransportUpgradeMessage.progressCardAgentScope {
                 self.errorText = nil
             }
