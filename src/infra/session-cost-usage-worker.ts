@@ -10,6 +10,7 @@ import {
   parseSqliteSessionFileMarker,
   type SqliteSessionFileMarker,
 } from "../config/sessions/legacy-sqlite-marker.js";
+import { SessionTranscriptColdError } from "../config/sessions/session-transcript-cold-error.js";
 import { withOpenClawAgentDatabaseReadOnly } from "../state/openclaw-agent-db-readonly.js";
 import { encodeOpenClawStateWorkerError } from "../state/openclaw-state-worker-error.js";
 import { hasErrnoCode } from "./errno.js";
@@ -1192,6 +1193,10 @@ export async function executeUsageCostWorker(
       ) {
         disappearedDuringScan.push(sourcePath);
         retainedArchiveKeys.add(filePath);
+        continue;
+      }
+      if (file.kind === "sqlite" && error instanceof SessionTranscriptColdError) {
+        unreadable.set(file.sourcePath, error);
         continue;
       }
       if (file.kind !== "jsonl" || !isSessionArchiveDecodeError(error)) {

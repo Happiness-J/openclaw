@@ -541,6 +541,73 @@ describe("usage archive identity", () => {
     expect(readCold(database.db, missingScope.sessionId)).toBeDefined();
   });
 
+  it("keeps refreshing healthy usage when a stripped transcript lost its cold archive", async () => {
+    const strippedScope = scopeFor("stripped-usage");
+    const coldConfig = {
+      ...config,
+      agents: { entries: { main: {} } },
+      session: {
+        store: strippedScope.storePath,
+        maintenance: { coldStorage: { enabled: true, afterDays: 30 } },
+      },
+    };
+    await seed(strippedScope, 17, false);
+    await replaceSessionEntry(strippedScope, {
+      sessionId: "current-usage",
+      updatedAt: 1,
+      lastActivityAt: 1,
+      lastInteractionAt: 1,
+    });
+    runOpenClawAgentWriteTransaction(
+      ({ db }) => {
+        executeSqliteQuerySync(
+          db,
+          getNodeSqliteKysely<DB>(db)
+            .updateTable("session_windows")
+            .set({ updated_at: 1, transcript_updated_at: 1 })
+            .where("session_id", "=", strippedScope.sessionId),
+        );
+      },
+      { agentId: "main", env: state.env },
+    );
+    expect(await maintainCold({ config: coldConfig })).toMatchObject({ archivedTranscripts: 1 });
+    const database = openOpenClawAgentDatabase({ agentId: "main", env: state.env });
+    const kysely = getNodeSqliteKysely<DB>(database.db);
+    executeSqliteQuerySync(
+      database.db,
+      kysely
+        .deleteFrom("session_transcript_cold_archives")
+        .where("session_id", "=", strippedScope.sessionId),
+    );
+    expect(readCold(database.db, strippedScope.sessionId)).toBeUndefined();
+    expect(
+      executeSqliteQuerySync(
+        database.db,
+        kysely
+          .selectFrom("transcript_events")
+          .select("seq")
+          .where("session_id", "=", strippedScope.sessionId)
+          .where("event_json", "is", null)
+          .where("event_zstd", "is", null),
+      ).rows.length,
+    ).toBeGreaterThan(0);
+    const strippedFile = formatSqliteSessionFileMarker(strippedScope);
+    const healthyScope = scopeFor("healthy-usage");
+    await seed(healthyScope, 19, undefined, Date.now());
+
+    const expectPartialTotal = async (totalTokens: number) =>
+      expect(
+        await loadCostUsageSummaryFromCache({ ...usageRange("main"), requestRefresh: false }),
+      ).toMatchObject({ totals: { totalTokens }, cacheStatus: { status: "partial" } });
+
+    await expect(refreshCostUsageCacheForAgent(main)).resolves.toBe("refreshed");
+    await expectPartialTotal(19);
+    await persistSessionTranscriptTurn(healthyScope, { messages: [{ message: assistant(23) }] });
+    await expect(refreshCostUsageCacheForAgent(main)).resolves.toBe("refreshed");
+    await expectPartialTotal(42);
+    expect(readRollups("main").map((row) => row.key)).not.toContain(strippedFile);
+  });
+
   it("discovers and reads compressed deleted archives for a non-main agent", async ({ signal }) => {
     const agentId = "worker";
     const { sessionId, sessionFile } = await archiveFixture({

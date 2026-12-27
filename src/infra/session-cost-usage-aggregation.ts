@@ -85,7 +85,7 @@ export async function refreshCostUsageCacheForAgent(params: {
       for (const { sessionFile, message } of result.unreadableFiles ?? []) {
         if (!reportedUnreadableFiles.has(sessionFile)) {
           reportedUnreadableFiles.add(sessionFile);
-          logger.warn(`kept the last usage for an archive that cannot be decoded: ${message}`, {
+          logger.warn(`kept the last usage for a transcript that cannot be read: ${message}`, {
             sessionFile,
           });
         }
